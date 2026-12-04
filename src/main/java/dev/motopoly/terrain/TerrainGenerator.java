@@ -1,5 +1,8 @@
 package dev.motopoly.terrain;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Designs brand-new ground for a selection and blends it into the
  * surrounding landscape.
@@ -38,6 +41,10 @@ public final class TerrainGenerator {
     // Octave noise rarely reaches its theoretical range; this stretches typical
     // output so `roughness` is close to the real peak deviation in blocks.
     private static final double NOISE_GAIN = 1.6;
+    private static final long WARP_SALT = 0x1B873593CC9E2D51L;
+    // How far (as a share of the band) and over what size the blend front wanders.
+    private static final double WARP_STRENGTH = 0.3;
+    private static final double WARP_SCALE = 11.0;
     private static final long EROSION_SALT = 0x5DEECE66DL;
     private static final long RANGE_SALT = 0x2545F4914F6CDD1DL;
     // Large vanilla shapes flatter than this inside the selection can't shape a height range.
@@ -74,6 +81,11 @@ public final class TerrainGenerator {
      */
     public static GeneratePlan plan(int[] heights, int fullW, int fullD, int margin,
                                     int originX, int originZ, GenerateParams params, int[] reference) {
+        return plan(heights, fullW, fullD, margin, originX, originZ, params, reference, Sol.LEGACY);
+    }
+
+    public static GeneratePlan plan(int[] heights, int fullW, int fullD, int margin,
+                                    int originX, int originZ, GenerateParams params, int[] reference, Sol sol) {
         if (heights.length != fullW * fullD) {
             throw new IllegalArgumentException("heights must be fullW*fullD");
         }
@@ -96,6 +108,18 @@ public final class TerrainGenerator {
         double[] zone = new double[w * d];
         double roughness = 0;
         boolean vanilla = false;
+        boolean blend = sol == Sol.BLEND || sol == Sol.ERODE;
+        // Small natural bumps for the band (blend modes): vanilla's, high-pass filtered and scaled to [-1.5, 1.5].
+        double[] bumps = null;
+        if (blend && reference != null) {
+            double[] smooth = lowPass(reference, fullW, fullD, reliefRadius(params.scale()));
+            for (int i = 0; i < smooth.length; i++) smooth[i] = reference[i] - smooth[i];
+            double size = innerPercentile95(smooth, fullW, fullD, margin);
+            if (size > 1e-6) {
+                for (int i = 0; i < smooth.length; i++) smooth[i] = clamp(smooth[i] / size, -1.5, 1.5);
+                bumps = smooth;
+            }
+        }
         if (params.isFlat()) {
             java.util.Arrays.fill(zone, params.lowY());
         } else {
@@ -120,6 +144,7 @@ public final class TerrainGenerator {
             }
             double[] levels = rangeLevels(params.lowY(), params.highY(),
                     hills, fullW, fullD, margin, originX, originZ, params.scale(), params.seed());
+            if (blend) softenLevels(levels, params.lowY(), params.highY());
             for (int z = 0; z < d; z++) {
                 for (int x = 0; x < w; x++) {
                     double detail;
@@ -150,6 +175,10 @@ public final class TerrainGenerator {
         double[] field = new double[fullW * fullD];
         for (int i = 0; i < field.length; i++) field[i] = heights[i];
         boolean[] pinned = new boolean[fullW * fullD];
+        // Blend modes: the zone's outline columns, and the noise that makes the band's width wander.
+        List<int[]> outline = blend ? outline(w, d, radius) : null;
+        OctaveNoise warp = blend ? new OctaveNoise(params.seed() ^ WARP_SALT, 2) : null;
+        double bumpSize = Double.isNaN(params.roughness()) ? clamp(autoRoughness(around), 0.4, 2.0) : params.roughness();
         for (int z = -band; z < d + band; z++) {
             for (int x = -band; x < w + band; x++) {
                 int fi = (z + margin) * fullW + (x + margin);
@@ -164,6 +193,20 @@ public final class TerrainGenerator {
                     inZone[(z + band) * bw + (x + band)] = true;
                     continue;
                 }
+                if (blend && band > 0) {
+                    double u = Math.min(1.0, gap / (band + 1.0));
+                    double wx = originX + margin + x;
+                    double wz = originZ + margin + z;
+                    // The envelope is zero where the band meets the zone and the old ground, so neither seam moves.
+                    double envelope = 4 * u * (1 - u);
+                    double n = clamp(warp.sample(wx / WARP_SCALE, wz / WARP_SCALE) * NOISE_GAIN, -1, 1);
+                    double a = smoothstep(clamp(u + WARP_STRENGTH * envelope * n, 0, 1));
+                    double edgeHeight = weightedEdge(zone, outline, w, x, z);
+                    double bump = bumps != null ? bumps[fi]
+                            : clamp(warp.sample(wx / 7.0 + 31.7, wz / 7.0 - 17.3) * NOISE_GAIN, -1, 1);
+                    field[fi] = edgeHeight + (heights[fi] - edgeHeight) * a + bumpSize * envelope * bump;
+                    continue;
+                }
                 // Nearest point on the zone's outline.
                 double k = dist > 0 ? radius / dist : 0;
                 int cx = clampIndex((int) Math.round(px + (x - px) * k), w);
@@ -172,6 +215,9 @@ public final class TerrainGenerator {
                 double t = band == 0 ? 1 : smoothstep(Math.min(1.0, gap / (band + 1.0)));
                 field[fi] = inner + (heights[fi] - inner) * t;
             }
+        }
+        if (sol == Sol.ERODE) {
+            erode(field, pinned, fullW, fullD, margin, band, w, d, inZone, params);
         }
         if (params.maxStep() > 0 && band > 0) {
             thermalErosion(field, fullW, fullD, ring, params.maxStep(), pinned);
@@ -185,6 +231,82 @@ public final class TerrainGenerator {
             }
         }
         return new GeneratePlan(target, band, inZone, roughness, around, vanilla);
+    }
+
+    /** Water erosion over the zone (ranges only) and band; the zone stays inside its range. */
+    private static void erode(double[] field, boolean[] pinned, int fullW, int fullD, int margin, int band,
+                              int w, int d, boolean[] inZone, GenerateParams params) {
+        boolean[] fixed = new boolean[field.length];
+        java.util.Arrays.fill(fixed, true);
+        int cells = 0;
+        for (int z = -band; z < d + band; z++) {
+            for (int x = -band; x < w + band; x++) {
+                int fi = (z + margin) * fullW + (x + margin);
+                // A flat zone is a building site: it stays as asked.
+                fixed[fi] = params.isFlat() && pinned[fi];
+                if (!fixed[fi]) cells++;
+            }
+        }
+        HydraulicErosion.erode(field, fullW, fullD, fixed, params.seed(), cells);
+        for (int z = 0; z < d; z++) {
+            for (int x = 0; x < w; x++) {
+                int fi = (z + margin) * fullW + (x + margin);
+                if (pinned[fi]) field[fi] = clamp(field[fi], params.lowY(), params.highY());
+            }
+        }
+    }
+
+    /** Zone columns that touch the band: the heights the band blends from. */
+    private static List<int[]> outline(int w, int d, double radius) {
+        List<int[]> out = new ArrayList<>();
+        for (int z = 0; z < d; z++) {
+            for (int x = 0; x < w; x++) {
+                if (!inRounded(x, z, w, d, radius)) continue;
+                if (!inRounded(x - 1, z, w, d, radius) || !inRounded(x + 1, z, w, d, radius)
+                        || !inRounded(x, z - 1, w, d, radius) || !inRounded(x, z + 1, w, d, radius)) {
+                    out.add(new int[] {x, z});
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean inRounded(int x, int z, int w, int d, double radius) {
+        if (x < 0 || z < 0 || x >= w || z >= d) return false;
+        double px = clamp(x, radius, w - 1 - radius);
+        double pz = clamp(z, radius, d - 1 - radius);
+        return Math.hypot(x - px, z - pz) - radius <= ROUND_SLACK;
+    }
+
+    /**
+     * Zone-edge height seen from (x, z): all outline columns, weighted by inverse distance to the fourth,
+     * the way vanilla weighs old chunk heights when it blends new terrain into them.
+     */
+    // ponytail: O(band cells x outline); bucket the outline if huge selections plan too slowly.
+    private static double weightedEdge(double[] zone, List<int[]> outline, int w, int x, int z) {
+        double sum = 0;
+        double weights = 0;
+        for (int[] c : outline) {
+            double dx = c[0] - x;
+            double dz = c[1] - z;
+            double d2 = dx * dx + dz * dz;
+            double k = 1 / (d2 * d2);
+            sum += k * zone[c[1] * w + c[0]];
+            weights += k;
+        }
+        return sum / weights;
+    }
+
+    /**
+     * Rounds off a linearly stretched range: most ground sits between the two heights and only the
+     * strongest shapes approach them, instead of the extremes always being hit exactly.
+     */
+    private static void softenLevels(double[] levels, int lo, int hi) {
+        double mid = (lo + hi) / 2.0;
+        double half = (hi - lo) / 2.0;
+        for (int i = 0; i < levels.length; i++) {
+            levels[i] = mid + half * Math.tanh(1.4 * (levels[i] - mid) / half);
+        }
     }
 
     /**

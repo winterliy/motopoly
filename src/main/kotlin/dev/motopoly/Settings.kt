@@ -6,19 +6,18 @@ data class Settings(
     val blocksPerTick: Int,
     val maxColumns: Int,
     val analysisMargin: Int,
-    val undoDepth: Int,
     val maxFillDepth: Int,
-    /** Width of the transition band outside the selection; players override it with /mt config distance. */
+    /** Width of the transition band outside the selection; players override it with //con distance. */
     val defaultDistance: Int,
-    /** Corner rounding 0~100; players override it with /mt config round. */
+    /** Corner rounding 0~100; players override it with //con round. */
     val defaultRound: Int,
-    /** Undulation in blocks, NaN = auto; players override it with /mt config rough. */
+    /** Undulation in blocks, NaN = auto; players override it with //con rough. */
     val defaultRough: Double,
     val scale: Double,
     /** Shape and dress new ground after what vanilla generates there, computed on the spot. */
     val vanillaTerrain: Boolean,
     val copyPlants: Boolean,
-    /** Default steepest height difference between neighbouring columns (0 = off); players override it with /mt config step. */
+    /** Default steepest height difference between neighbouring columns (0 = off); players override it with //con step. */
     val maxStep: Double,
     /** How far sand reaches inland from water. */
     val beachWidth: Int,
@@ -30,7 +29,6 @@ data class Settings(
             blocksPerTick = config.getInt("blocks-per-tick", 20000).coerceAtLeast(100),
             maxColumns = config.getInt("max-columns", 262144).coerceAtLeast(1),
             analysisMargin = config.getInt("analysis-margin", 8).coerceIn(1, 64),
-            undoDepth = config.getInt("undo-depth", 5).coerceAtLeast(0),
             maxFillDepth = config.getInt("max-fill-depth", 64).coerceIn(1, 512),
             defaultDistance = config.getInt("defaults.distance", config.getInt("defaults.smooth", 10)).coerceIn(0, 64),
             defaultRound = config.getInt("defaults.round", 0).coerceIn(0, 100),

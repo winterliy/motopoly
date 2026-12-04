@@ -65,7 +65,7 @@ public record TerrainStats(int min, int max, double mean, int median, double std
                 lapCount == 0 ? 0 : lapSum / lapCount);
     }
 
-    /** Rough vanilla-biome reading of the terrain, for the /mt info report. */
+    /** Rough vanilla-biome reading of the terrain, for the //info report. */
     public String describe() {
         if (roughness < 0.6 && stdDev < 2.5) return "평원";
         if (roughness < 1.5 && stdDev < 6) return "완만한 구릉";

@@ -2,15 +2,15 @@ name: Motopoly
 version: '${version}'
 main: dev.motopoly.MotopolyPlugin
 api-version: '26.3'
-description: 선택 구역에 주변 지형과 자연스럽게 이어지는 땅을 생성하는 건축용 플러그인
+description: WorldEdit 선택 구역에 주변과 자연스럽게 이어지는 땅을 생성하는 애드온
+depend: [WorldEdit]
 libraries:
   - org.jetbrains.kotlin:kotlin-stdlib:${kotlinVersion}
 
 commands:
   motopoly:
-    description: Motopoly 땅 생성 명령어
-    usage: /<command> <pos1|pos2|gen [y]|config <distance|round|rough|step> [값]|undo|help>
-    aliases: [mt]
+    description: Motopoly 도움말과 설정 다시 읽기
+    usage: /<command> <help|reload>
     permission: motopoly.use
 
 permissions:

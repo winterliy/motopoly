@@ -7,19 +7,24 @@ plugins {
 }
 
 group = "dev.motopoly"
-version = "3.1.0"
+version = "4.0.0"
 
 val kotlinVersion = "2.4.20"
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
+    maven("https://maven.enginehub.org/repo/")
 }
 
 dependencies {
     // Server internals too: vanilla terrain is sampled straight from the world's own generator.
     paperweight.paperDevBundle("26.3.build.218-stable")
 
+    // The server provides WorldEdit; its transitive Paper/Guava pins would fight the dev bundle.
+    compileOnly("com.sk89q.worldedit:worldedit-bukkit:7.4.6") { isTransitive = false }
+    compileOnly("com.sk89q.worldedit:worldedit-core:7.4.6") { isTransitive = false }
+    testImplementation(kotlin("test"))
     testImplementation(platform("org.junit:junit-bom:5.13.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

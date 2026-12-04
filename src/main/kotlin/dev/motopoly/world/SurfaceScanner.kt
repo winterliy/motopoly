@@ -1,6 +1,6 @@
 package dev.motopoly.world
 
-import dev.motopoly.selection.Region
+import com.sk89q.worldedit.regions.CuboidRegion
 import org.bukkit.ChunkSnapshot
 import org.bukkit.Material
 import org.bukkit.Tag
@@ -72,12 +72,13 @@ object SurfaceScanner {
      * Loads the chunks (async on Paper), snapshots them on the main thread and
      * builds the grid on [async].
      */
-    fun scan(region: Region, margin: Int, async: Executor): CompletableFuture<SurfaceGrid> {
-        val world = region.world
-        val minX = region.minX - margin
-        val minZ = region.minZ - margin
-        val maxX = region.maxX + margin
-        val maxZ = region.maxZ + margin
+    fun scan(world: World, region: CuboidRegion, margin: Int, async: Executor): CompletableFuture<SurfaceGrid> {
+        val min = region.minimumPoint
+        val max = region.maximumPoint
+        val minX = min.x() - margin
+        val minZ = min.z() - margin
+        val maxX = max.x() + margin
+        val maxZ = max.z() + margin
 
         val futures = ArrayList<CompletableFuture<ChunkSnapshot>>()
         for (cx in (minX shr 4)..(maxX shr 4)) {

@@ -3,12 +3,9 @@ package dev.motopoly.world
 import dev.motopoly.terrain.GeneratePlan
 import dev.motopoly.terrain.OctaveNoise
 import dev.motopoly.terrain.OreTable
-import org.bukkit.Bukkit
 import org.bukkit.Material
 import org.bukkit.block.data.BlockData
 import org.bukkit.block.data.Snowable
-import org.bukkit.plugin.Plugin
-import org.bukkit.scheduler.BukkitTask
 
 /** The material stack of a column, copied so new ground matches the local biome. */
 private class ColumnProfile(val top: BlockData, val filler: BlockData, val fillerDepth: Int, val deep: BlockData)
@@ -273,35 +270,6 @@ object GenerateJob {
         var depth = 1
         while (depth < MAX_FILLER_DEPTH && at(1 + depth)?.material == filler.material) depth++
         return ColumnProfile(top, filler, depth, ground(1 + depth) ?: STONE)
-    }
-
-    /**
-     * Writes [changes] on the main thread, [blocksPerTick] at a time, without
-     * physics so water and sand don't cascade mid-edit.
-     */
-    fun apply(
-        plugin: Plugin, changes: ChangeSet, undo: Boolean, blocksPerTick: Int,
-        onProgress: (done: Int, total: Int) -> Unit, onDone: () -> Unit,
-    ): BukkitTask {
-        val world = Bukkit.getWorld(changes.worldId) ?: error("world is not loaded")
-        var cursor = 0
-        var lastReport = 0
-        lateinit var task: BukkitTask
-        task = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
-            val end = minOf(cursor + blocksPerTick, changes.size)
-            changes.forEach(cursor until end, undo) { x, y, z, data ->
-                world.getBlockAt(x, y, z).setBlockData(data, false)
-            }
-            cursor = end
-            if (cursor >= changes.size) {
-                task.cancel()
-                onDone()
-            } else if (cursor - lastReport >= changes.size / 5) {
-                lastReport = cursor
-                onProgress(cursor, changes.size)
-            }
-        }, 1L, 1L)
-        return task
     }
 }
 
