@@ -41,10 +41,15 @@ public final class TerrainGenerator {
     // Octave noise rarely reaches its theoretical range; this stretches typical
     // output so `roughness` is close to the real peak deviation in blocks.
     private static final double NOISE_GAIN = 1.6;
+    // Blend modes: deepest bite into the selection's edge, its size, and the band relief's strength.
+    private static final int MAX_AUTO_WIDTH = 40;
+    private static final double MAX_INSET = 7;
+    private static final double INSET_SCALE = 13.0;
+    private static final double BAND_RELIEF = 3.0;
     private static final double SILT = 0.2;
     private static final long WARP_SALT = 0x1B873593CC9E2D51L;
     // How far (as a share of the band) and over what size the blend front wanders.
-    private static final double WARP_STRENGTH = 0.3;
+    private static final double WARP_STRENGTH = 0.45;
     private static final double WARP_SCALE = 11.0;
     private static final long EROSION_SALT = 0x5DEECE66DL;
     private static final long RANGE_SALT = 0x2545F4914F6CDD1DL;
@@ -83,6 +88,16 @@ public final class TerrainGenerator {
     public static GeneratePlan plan(int[] heights, int fullW, int fullD, int margin,
                                     int originX, int originZ, GenerateParams params, int[] reference) {
         return plan(heights, fullW, fullD, margin, originX, originZ, params, reference, Sol.LEGACY);
+    }
+
+    /**
+     * Band width the blend modes want: wide enough to climb from the surroundings to the asked
+     * heights gently, never narrower than {@code distance}. 0 stays 0.
+     */
+    public static int blendWidth(int distance, int lowY, int highY, TerrainStats around) {
+        if (distance == 0) return 0;
+        int rise = Math.max(around.max() - lowY, highY - around.min());
+        return Math.max(distance, Math.min(MAX_AUTO_WIDTH, (int) Math.ceil(rise * 1.5)));
     }
 
     public static GeneratePlan plan(int[] heights, int fullW, int fullD, int margin,
@@ -181,9 +196,25 @@ public final class TerrainGenerator {
         for (int i = 0; i < field.length; i++) field[i] = heights[i];
         boolean[] pinned = new boolean[fullW * fullD];
         // Blend modes: the zone's outline columns, and the noise that makes the band's width wander.
-        List<int[]> outline = blend ? outline(w, d, radius) : null;
         OctaveNoise warp = blend ? new OctaveNoise(params.seed() ^ WARP_SALT, 2) : null;
-        double bumpSize = Double.isNaN(params.roughness()) ? clamp(autoRoughness(around), 0.4, 2.0) : params.roughness();
+        // Blend modes also let the band eat unevenly into the selection, so its outline isn't a ruled rectangle.
+        double[] inset = new double[w * d];
+        boolean[] mask = new boolean[w * d];
+        double deepest = blend && band > 0 ? Math.min(MAX_INSET, Math.min(w, d) / 6.0) : 0;
+        for (int z = 0; z < d; z++) {
+            for (int x = 0; x < w; x++) {
+                if (deepest >= 1) {
+                    double n = clamp(warp.sample((originX + margin + x) / INSET_SCALE + 57.3,
+                            (originZ + margin + z) / INSET_SCALE - 11.9) * NOISE_GAIN, -1, 1);
+                    inset[z * w + x] = deepest * (n + 1) / 2;
+                }
+                int edge = Math.min(Math.min(x, w - 1 - x), Math.min(z, d - 1 - z));
+                mask[z * w + x] = inRounded(x, z, w, d, radius) && edge >= Math.floor(inset[z * w + x]);
+            }
+        }
+        List<int[]> outline = blend ? outline(mask, w, d) : null;
+        double bumpSize = Double.isNaN(params.roughness())
+                ? clamp(BAND_RELIEF * autoRoughness(around), 2.0, 4.5) : params.roughness();
         for (int z = -band; z < d + band; z++) {
             for (int x = -band; x < w + band; x++) {
                 int fi = (z + margin) * fullW + (x + margin);
@@ -191,7 +222,8 @@ public final class TerrainGenerator {
                 double pz = clamp(z, radius, d - 1 - radius);
                 double dist = Math.hypot(x - px, z - pz);
                 double gap = dist - radius;
-                boolean inside = x >= 0 && x < w && z >= 0 && z < d && gap <= ROUND_SLACK;
+                boolean inSelection = x >= 0 && x < w && z >= 0 && z < d;
+                boolean inside = inSelection && (blend ? mask[z * w + x] : gap <= ROUND_SLACK);
                 if (inside) {
                     field[fi] = zone[z * w + x];
                     pinned[fi] = true;
@@ -199,7 +231,12 @@ public final class TerrainGenerator {
                     continue;
                 }
                 if (blend && band > 0) {
-                    double u = Math.min(1.0, gap / (band + 1.0));
+                    // How deep the zone's edge was pushed in here (the nearest selection column's inset).
+                    double in = inset[clampIndex(z, d) * w + clampIndex(x, w)];
+                    double out = inSelection
+                            ? Math.max(1, in - Math.min(Math.min(x, w - 1 - x), Math.min(z, d - 1 - z)))
+                            : Math.max(0, gap) + in;
+                    double u = Math.min(1.0, out / (band + in + 1.0));
                     double wx = originX + margin + x;
                     double wz = originZ + margin + z;
                     // The envelope is zero where the band meets the zone and the old ground, so neither seam moves.
@@ -207,8 +244,8 @@ public final class TerrainGenerator {
                     double n = clamp(warp.sample(wx / WARP_SCALE, wz / WARP_SCALE) * NOISE_GAIN, -1, 1);
                     double a = smoothstep(clamp(u + WARP_STRENGTH * envelope * n, 0, 1));
                     double edgeHeight = weightedEdge(zone, outline, w, x, z);
-                    double bump = bumps != null ? bumps[fi]
-                            : clamp(warp.sample(wx / 7.0 + 31.7, wz / 7.0 - 17.3) * NOISE_GAIN, -1, 1);
+                    double hummock = clamp(warp.sample(wx / 9.0 + 31.7, wz / 9.0 - 17.3) * NOISE_GAIN, -1, 1);
+                    double bump = bumps != null ? clamp(0.5 * bumps[fi] + hummock, -1.5, 1.5) : hummock;
                     field[fi] = edgeHeight + (heights[fi] - edgeHeight) * a + bumpSize * envelope * bump;
                     continue;
                 }
@@ -304,13 +341,13 @@ public final class TerrainGenerator {
     }
 
     /** Zone columns that touch the band: the heights the band blends from. */
-    private static List<int[]> outline(int w, int d, double radius) {
+    private static List<int[]> outline(boolean[] mask, int w, int d) {
         List<int[]> out = new ArrayList<>();
         for (int z = 0; z < d; z++) {
             for (int x = 0; x < w; x++) {
-                if (!inRounded(x, z, w, d, radius)) continue;
-                if (!inRounded(x - 1, z, w, d, radius) || !inRounded(x + 1, z, w, d, radius)
-                        || !inRounded(x, z - 1, w, d, radius) || !inRounded(x, z + 1, w, d, radius)) {
+                if (!mask[z * w + x]) continue;
+                if (x == 0 || z == 0 || x == w - 1 || z == d - 1 || !mask[z * w + x - 1] || !mask[z * w + x + 1]
+                        || !mask[(z - 1) * w + x] || !mask[(z + 1) * w + x]) {
                     out.add(new int[] {x, z});
                 }
             }
@@ -319,7 +356,6 @@ public final class TerrainGenerator {
     }
 
     private static boolean inRounded(int x, int z, int w, int d, double radius) {
-        if (x < 0 || z < 0 || x >= w || z >= d) return false;
         double px = clamp(x, radius, w - 1 - radius);
         double pz = clamp(z, radius, d - 1 - radius);
         return Math.hypot(x - px, z - pz) - radius <= ROUND_SLACK;

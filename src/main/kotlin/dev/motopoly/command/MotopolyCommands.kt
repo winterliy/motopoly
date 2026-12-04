@@ -13,6 +13,7 @@ import dev.motopoly.Settings
 import dev.motopoly.msg
 import dev.motopoly.terrain.GenerateParams
 import dev.motopoly.terrain.Sol
+import dev.motopoly.terrain.TerrainGenerator
 import dev.motopoly.terrain.TerrainStats
 import dev.motopoly.world.ChangeSet
 import dev.motopoly.world.Generation
@@ -32,9 +33,10 @@ import org.bukkit.event.player.PlayerCommandPreprocessEvent
 import org.bukkit.persistence.PersistentDataType
 import org.bukkit.scheduler.BukkitTask
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 
 private const val BLUR_PASSES = 2
-private val SETTINGS = listOf("distance", "round", "rough", "step")
+private val SETTINGS = listOf("distance", "round", "rough", "step", "widen")
 
 /** `//g`, `//sol`, `//con`, `//info` on the WorldEdit selection, plus `/motopoly help|reload`. */
 class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
@@ -92,7 +94,7 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
         <yellow>2.</yellow> <yellow>//g [y]</yellow> <gray>지형 생성. y를 주면 그 높이의 평지, 없으면 두 지점의 Y 범위
         <yellow>3.</yellow> <yellow>//undo</yellow>, <yellow>//redo</yellow> <gray>되돌리기
         <yellow>//sol <1|2|beta|legacy></yellow> <gray>생성 방식 (1 블렌딩, 2 블렌딩+침식, beta 바닐라 우선, legacy 3.1.0)
-        <yellow>//con <distance|round|rough|step> [값]</yellow> <gray>설정, 값을 빼면 기본값
+        <yellow>//con <distance|round|rough|step|widen> [값]</yellow> <gray>설정, 값을 빼면 기본값
         <yellow>//info</yellow> <gray>지형 분석. WorldEdit의 수식 생성은 //gen, //generate
         """.trimIndent()
     )
@@ -127,13 +129,16 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
     private fun stepOf(p: Player) =
         p.persistentDataContainer.get(key("step"), PersistentDataType.INTEGER) ?: plugin.settings.maxStep.toInt()
 
+    private fun widenOf(player: Player) =
+        player.persistentDataContainer.get(key("widen"), PersistentDataType.BOOLEAN) ?: false
+
     private fun config(player: Player, name: String?, value: String?) {
         val setting = name?.lowercase()
         if (setting == null) {
             val rough = roughOf(player).let { if (it.isNaN()) "auto" else it.toString() }
             player.msg(
                 "<white>distance <aqua>${distanceOf(player)}</aqua>, round <aqua>${roundOf(player)}</aqua>, " +
-                    "rough <aqua>$rough</aqua>, step <aqua>${stepOf(player)}</aqua> <gray>(//con <항목> [값])"
+                    "rough <aqua>$rough</aqua>, step <aqua>${stepOf(player)}</aqua>, widen <aqua>${widenOf(player)}</aqua> <gray>(//con <항목> [값])"
             )
             return
         }
@@ -148,7 +153,13 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
             player.msg("<green>$setting 값을 기본값으로 되돌렸어요.")
             return
         }
-        if (setting == "rough") {
+        if (setting == "widen") {
+            val on = value.toBooleanStrictOrNull() ?: run {
+                player.msg("<red>widen은 true 또는 false예요.")
+                return
+            }
+            data.set(key(setting), PersistentDataType.BOOLEAN, on)
+        } else if (setting == "rough") {
             val rough = Settings.parseRough(value)?.takeIf { it.isNaN() || it <= 16 } ?: run {
                 player.msg("<red>rough는 auto 또는 0~16 사이 숫자예요.")
                 return
@@ -218,15 +229,36 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
             return
         }
         val settings = plugin.settings
-        val params = GenerateParams(
-            low, high, roughOf(player), settings.scale, distanceOf(player), BLUR_PASSES, stepOf(player).toDouble(),
-            world.seed, minY, maxY, roundOf(player),
-        )
+        val distance = distanceOf(player)
+        val autoWidth = widenOf(player)
+        val rough = roughOf(player)
+        val step = stepOf(player).toDouble()
+        val round = roundOf(player)
+        val seed = world.seed
+        fun paramsFor(width: Int) =
+            GenerateParams(low, high, rough, settings.scale, width, BLUR_PASSES, step, seed, minY, maxY, round)
         // The band plus a fixed ring beyond it that holds the band's outer end.
-        val margin = params.edge() + settings.analysisMargin
+        fun scan(width: Int) = SurfaceScanner.scan(world, region, width + settings.analysisMargin, plugin.async)
+        // Blend modes widen the band to fit the climb, which takes a second, wider look.
+        val widened = scan(distance).thenCompose { grid ->
+            val around = TerrainStats.ofBand(grid.heights, grid.width, grid.depth, grid.margin)
+            val width = if (autoWidth && (sol == Sol.BLEND || sol == Sol.ERODE)) {
+                TerrainGenerator.blendWidth(distance, low, high, around)
+            } else {
+                distance
+            }
+            if (width == distance) {
+                CompletableFuture.completedFuture(grid to distance)
+            } else {
+                // Chunk loading has to start on the server thread.
+                CompletableFuture.supplyAsync({ scan(width) }, plugin.server.scheduler.getMainThreadExecutor(plugin))
+                    .thenCompose { it }.thenApply { it to width }
+            }
+        }
         busy += player.uniqueId
         player.msg("<gray>주변 지형을 분석하고 땅을 설계하는 중...")
-        SurfaceScanner.scan(world, region, margin, plugin.async).thenApplyAsync({ grid ->
+        widened.thenApplyAsync({ (grid, width) ->
+            val params = paramsFor(width)
             val vanilla = if (sol == Sol.BETA) {
                 // Chunks under the selection are "new"; every other scanned chunk is old ground to meet.
                 val min = region.minimumPoint
@@ -244,10 +276,10 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
                 null
             }
             val around = TerrainStats.ofBand(grid.heights, grid.width, grid.depth, grid.margin)
-            around to Generation.design(
+            Triple(around, width, Generation.design(
                 grid, vanilla, params, settings.maxFillDepth, settings.copyPlants, settings.beachWidth,
                 settings.fillOres, sol,
-            )
+            ))
         }, plugin.async).whenComplete { result, error ->
             Bukkit.getScheduler().runTask(plugin, Runnable {
                 if (error != null) {
@@ -256,9 +288,12 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
                     plugin.slF4JLogger.warn("generate failed", error)
                     return@Runnable
                 }
-                val (around, generation) = result
+                val (around, width, generation) = result
+                if (width > distance) {
+                    player.msg("<gray>완만하게 잇도록 연결 지대를 $distance → ${width}블록으로 넓혔어요.")
+                }
                 val rise = maxOf(high - around.median(), around.median() - low)
-                if (sol != Sol.BETA && rise > params.edge() * maxOf(1.0, params.maxStep())) {
+                if (sol != Sol.BETA && rise > width * maxOf(1.0, step)) {
                     player.msg("<yellow>주변과 높이 차가 커서 경사가 가팔라져요. <gray>//con distance ${minOf(64, rise)} 를 권장해요.")
                 }
                 val target = generation.plan.target()

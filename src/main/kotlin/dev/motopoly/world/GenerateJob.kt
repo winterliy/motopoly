@@ -3,7 +3,10 @@ package dev.motopoly.world
 import dev.motopoly.terrain.GeneratePlan
 import dev.motopoly.terrain.OctaveNoise
 import dev.motopoly.terrain.OreTable
+import dev.motopoly.terrain.TreeCleanup
 import org.bukkit.Material
+import org.bukkit.Tag
+import org.bukkit.block.data.type.Leaves
 import org.bukkit.block.data.BlockData
 import org.bukkit.block.data.Snowable
 
@@ -73,7 +76,7 @@ object GenerateJob {
      */
     fun computeChanges(
         grid: SurfaceGrid, plan: GeneratePlan, maxFillDepth: Int,
-        vanilla: VanillaColumns?, copyPlants: Boolean,
+        vanilla: VanillaColumns?, copyPlants: Boolean, clearSelection: Boolean,
         waterLevel: Int?, beachWidth: Int, seed: Long, fillOres: Boolean,
     ): ChangeSet {
         val changes = ChangeSet(grid.world.uid)
@@ -96,9 +99,11 @@ object GenerateJob {
                 val surface = plan.target()[(iz + band) * bw + (ix + band)]
                 val gi = grid.index(x, z)
                 val inZone = plan.zone()[(iz + band) * bw + (ix + band)]
-                // The band only reshapes ground where its height really changes.
-                if (!inZone && surface == grid.heights[gi]) continue
-                val ownDry = !inZone && grid.surface[gi] == grid.heights[gi]
+                // The band only reshapes ground where its height really changes. Blend modes cut into the
+                // selection's edge with their band, and what stands inside the selection still goes.
+                val cleared = inZone || (clearSelection && ix in 0 until w && iz in 0 until d)
+                if (!cleared && surface == grid.heights[gi]) continue
+                val ownDry = !cleared && grid.surface[gi] == grid.heights[gi]
 
                 val (bx, bz) = nearestOutside(ix, iz, w, d)
                 val outsideX = grid.originX + m + bx
@@ -111,7 +116,10 @@ object GenerateJob {
                 // What vanilla lays here, where vanilla itself has dry land.
                 val vanillaHere = vanilla != null && vanilla.dry(gi)
                 val snowy = vanillaHere && vanilla.snowy[gi]
-                val underwater = waterLevel != null && surface < waterLevel
+                // Blend modes don't pour water into what was a dry hole below the water line (a ravine, a pit).
+                val wasDryHole = clearSelection && waterLevel != null && grid.heights[gi] < waterLevel &&
+                    grid.surface[gi] == grid.heights[gi]
+                val underwater = waterLevel != null && surface < waterLevel && !wasDryHole
                 val bed = if (seabed != null && (underwater || surface <= waterLevel!! + 2)) seabed.profileAt(x, z) else null
                 val sand = bed?.top?.material?.takeIf { it == Material.SAND || it == Material.RED_SAND }
                 val beach = sand != null && !underwater && surface <= waterLevel!! + 2 && toWater!![gi] <= beachWidth
@@ -139,10 +147,10 @@ object GenerateJob {
                     if (y in floor..ceiling) changes.add(x, y, z, grid.blockData(x, y, z), data)
                 }
 
-                val flooded = waterLevel != null && surface < waterLevel
+                val flooded = underwater
                 val top = maxOf(grid.skyHeights[gi], surface + plants.size, if (flooded) waterLevel else surface)
                 for (y in surface + 1..top) {
-                    set(y, if (flooded && y <= waterLevel) WATER else plants.getOrNull(y - surface - 1) ?: AIR)
+                    set(y, if (flooded && y <= waterLevel!!) WATER else plants.getOrNull(y - surface - 1) ?: AIR)
                 }
                 set(surface, profile.top)
                 for (i in 1..profile.fillerDepth) set(surface - i, profile.filler)
@@ -157,7 +165,41 @@ object GenerateJob {
                 if (y >= floor && y < surface - profile.fillerDepth && grid.type(x, y, z) in TOPSOIL) set(y, DIRT)
             }
         }
+        clearHangingTrees(grid, changes)
         return changes
+    }
+
+    /** Takes down what is left in the air of trees the changes cut into. */
+    private fun clearHangingTrees(grid: SurfaceGrid, changes: ChangeSet) {
+        fun inside(x: Int, y: Int, z: Int) = x - grid.originX in 0 until grid.width &&
+            z - grid.originZ in 0 until grid.depth && y in grid.world.minHeight until grid.world.maxHeight
+        val world = TreeCleanup.World { x, y, z ->
+            if (!inside(x, y, z)) return@World TreeCleanup.Kind.OTHER
+            val type = grid.type(x, y, z)
+            when {
+                Tag.LOGS.isTagged(type) -> TreeCleanup.Kind.LOG
+                Tag.LEAVES.isTagged(type) ->
+                    if ((grid.blockData(x, y, z) as? Leaves)?.isPersistent == true) TreeCleanup.Kind.OTHER
+                    else TreeCleanup.Kind.LEAF
+                SurfaceScanner.isTerrain(type) -> TreeCleanup.Kind.GROUND
+                else -> TreeCleanup.Kind.OTHER
+            }
+        }
+        val removed = HashSet<TreeCleanup.Pos>()
+        // Columns whose ground changes; clearing only the air above a column doesn't unroot anything.
+        val dug = HashSet<Pair<Int, Int>>()
+        changes.forEach(0 until changes.size) { x, y, z, data ->
+            val kind = world.at(x, y, z)
+            if (kind == TreeCleanup.Kind.LOG || kind == TreeCleanup.Kind.LEAF) removed += TreeCleanup.Pos(x, y, z)
+            if (kind == TreeCleanup.Kind.GROUND || SurfaceScanner.isTerrain(data.material)) dug += x to z
+        }
+        val spared = TreeCleanup.spared(world, removed) { x, z -> (x to z) in dug }
+        // Only where the edit would have left air: ground and water still go in.
+        changes.removeIf { x, y, z, data -> data.material.isAir && TreeCleanup.Pos(x, y, z) in spared }
+        removed.removeAll(spared)
+        for (p in TreeCleanup.hanging(world, removed)) {
+            changes.add(p.x(), p.y(), p.z(), grid.blockData(p.x(), p.y(), p.z()), AIR)
+        }
     }
 
     /**

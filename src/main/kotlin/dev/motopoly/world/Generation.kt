@@ -26,7 +26,7 @@ data class Generation(
                 grid.heights, grid.width, grid.depth, grid.margin, grid.originX, grid.originZ, params, vanilla?.heights, sol
             )
             val changes = GenerateJob.computeChanges(
-                grid, plan, maxFillDepth, vanilla, copyPlants, waterLevel, beachWidth, params.seed(), fillOres,
+                grid, plan, maxFillDepth, vanilla, copyPlants, sol == Sol.BLEND || sol == Sol.ERODE, waterLevel, beachWidth, params.seed(), fillOres,
             )
             return Generation(plan, changes)
         }

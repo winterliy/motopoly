@@ -28,6 +28,19 @@ class ChangeSet(val worldId: UUID) {
         size++
     }
 
+    /** Drops the edits [drop] picks, given each edit's position and new state. */
+    fun removeIf(drop: (x: Int, y: Int, z: Int, data: BlockData) -> Boolean) {
+        var kept = 0
+        for (i in 0 until size) {
+            val p = positions[i]
+            if (drop(unpackX(p), unpackY(p), unpackZ(p), palette[after[i]])) continue
+            positions[kept] = p
+            after[kept] = after[i]
+            kept++
+        }
+        size = kept
+    }
+
     fun forEach(range: IntRange, action: (x: Int, y: Int, z: Int, data: BlockData) -> Unit) {
         for (i in range) {
             val p = positions[i]
