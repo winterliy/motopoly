@@ -66,6 +66,14 @@ class SolTest {
     }
 
     @Test
+    void betaTakesTheReferenceWhateverTheHeights() {
+        int[] t = plan(Sol.BETA, 66, 66, BAND).target();
+        int bw = W + 2 * BAND;
+        assertEquals(hills(80)[(M + 5) * FW + M + 5], t[(BAND + 5) * bw + BAND + 5]);
+        assertTrue(Math.abs(t[0] - hills(70)[(M - BAND) * FW + M - BAND]) <= 1);
+    }
+
+    @Test
     void tinySelectionsAndNoBandDoNotThrow() {
         for (Sol sol : new Sol[] {Sol.BLEND, Sol.ERODE, Sol.LEGACY}) {
             GenerateParams p = new GenerateParams(64, 70, Double.NaN, 48, 0, 2, 1.0, 1L, -64, 319);

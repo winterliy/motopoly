@@ -80,7 +80,9 @@ object VanillaTerrain {
      * Safe off the main thread; chunks are spread over the common pool. Null
      * if the world doesn't use vanilla's noise generator or a step fails (logged).
      */
-    fun sample(world: World, originX: Int, originZ: Int, width: Int, depth: Int, logger: Logger): VanillaColumns? = try {
+    fun sample(world: World, originX: Int, originZ: Int, width: Int, depth: Int, logger: Logger,
+        blender: Blender = Blender.empty(),
+    ): VanillaColumns? = try {
         val level = (world as CraftWorld).handle
         val generator = level.chunkSource.generator as? NoiseBasedChunkGenerator
             ?: error("${world.name} does not use vanilla's noise generator")
@@ -109,7 +111,7 @@ object VanillaTerrain {
             val biomeManager = BiomeManager(generator.biomeSource.createUncachedResolver(random), BiomeManager.obfuscateSeed(level.seed))
             val noiseSettings = settings.noiseSettings().clampToHeightAccessor(chunk.heightAccessorForGeneration)
             val volume = chunkVolume.invoke(null, chunk, noiseSettings) as DensityVolume
-            NoiseChunk(random, null, settings, fluids, Blender.empty(), volume).use { noise ->
+            NoiseChunk(random, null, settings, fluids, blender, volume).use { noise ->
                 doFill.invoke(generator, noise, chunk)
                 buildSurface.invoke(generator, chunk, noise, random, biomeManager, possibleBiomes, settings.materialRule().value(), level)
             }

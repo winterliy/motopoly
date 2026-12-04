@@ -41,6 +41,7 @@ public final class TerrainGenerator {
     // Octave noise rarely reaches its theoretical range; this stretches typical
     // output so `roughness` is close to the real peak deviation in blocks.
     private static final double NOISE_GAIN = 1.6;
+    private static final double SILT = 0.2;
     private static final long WARP_SALT = 0x1B873593CC9E2D51L;
     // How far (as a share of the band) and over what size the blend front wanders.
     private static final double WARP_STRENGTH = 0.3;
@@ -104,6 +105,10 @@ public final class TerrainGenerator {
         heights = despikeMargin(heights, fullW, fullD, margin, DESPIKE_RADIUS);
 
         TerrainStats around = TerrainStats.ofBand(heights, fullW, fullD, margin);
+        if (sol == Sol.BETA) {
+            if (reference == null) throw new IllegalStateException("beta needs vanilla terrain");
+            return seedTerrain(heights, fullW, fullD, margin, band, params, reference, around);
+        }
 
         double[] zone = new double[w * d];
         double roughness = 0;
@@ -233,6 +238,32 @@ public final class TerrainGenerator {
         return new GeneratePlan(target, band, inZone, roughness, around, vanilla);
     }
 
+    /**
+     * Vanilla first: the selection takes the terrain the seed makes there ({@code reference}, already
+     * bent towards the old ground by vanilla's blender) and the band eases from it into the old ground.
+     * Heights, corner rounding and roughness settings don't apply.
+     */
+    private static GeneratePlan seedTerrain(int[] heights, int fullW, int fullD, int margin, int band,
+                                            GenerateParams params, int[] reference, TerrainStats around) {
+        int w = fullW - 2 * margin;
+        int d = fullD - 2 * margin;
+        int bw = w + 2 * band;
+        int[] target = new int[bw * (d + 2 * band)];
+        boolean[] inZone = new boolean[target.length];
+        for (int z = -band; z < d + band; z++) {
+            for (int x = -band; x < w + band; x++) {
+                int fi = (z + margin) * fullW + (x + margin);
+                int i = (z + band) * bw + (x + band);
+                double gap = Math.hypot(x - clamp(x, 0, w - 1), z - clamp(z, 0, d - 1));
+                inZone[i] = gap == 0;
+                double a = smoothstep(Math.min(1, gap / (band + 1.0)));
+                int y = (int) Math.round(reference[fi] + (heights[fi] - reference[fi]) * a);
+                target[i] = Math.max(params.minY(), Math.min(params.maxY(), y));
+            }
+        }
+        return new GeneratePlan(target, band, inZone, 0, around, true);
+    }
+
     /** Water erosion over the zone (ranges only) and band; the zone stays inside its range. */
     private static void erode(double[] field, boolean[] pinned, int fullW, int fullD, int margin, int band,
                               int w, int d, boolean[] inZone, GenerateParams params) {
@@ -247,13 +278,29 @@ public final class TerrainGenerator {
                 if (!fixed[fi]) cells++;
             }
         }
+        double[] before = field.clone();
         HydraulicErosion.erode(field, fullW, fullD, fixed, params.seed(), cells);
+        // Keep the gullies but only a little of the silt: left whole, it fills every hollow dead level.
+        for (int i = 0; i < field.length; i++) {
+            if (field[i] > before[i]) field[i] = before[i] + (field[i] - before[i]) * SILT;
+        }
         for (int z = 0; z < d; z++) {
             for (int x = 0; x < w; x++) {
                 int fi = (z + margin) * fullW + (x + margin);
-                if (pinned[fi]) field[fi] = clamp(field[fi], params.lowY(), params.highY());
+                if (pinned[fi] && !params.isFlat()) field[fi] = squeeze(field[fi], params.lowY(), params.highY());
             }
         }
+    }
+
+    /**
+     * Brings {@code v} into [lo, hi] by compressing whatever nears or passes an end, so ground eroded
+     * past the range keeps its shape instead of being cut off into a flat floor.
+     */
+    private static double squeeze(double v, int lo, int hi) {
+        double knee = (hi - lo) * 0.3;
+        if (v < lo + knee) return lo + knee - knee * Math.tanh((lo + knee - v) / knee);
+        if (v > hi - knee) return hi - knee + knee * Math.tanh((v - hi + knee) / knee);
+        return v;
     }
 
     /** Zone columns that touch the band: the heights the band blends from. */

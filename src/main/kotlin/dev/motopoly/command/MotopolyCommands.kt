@@ -17,6 +17,7 @@ import dev.motopoly.terrain.TerrainStats
 import dev.motopoly.world.ChangeSet
 import dev.motopoly.world.Generation
 import dev.motopoly.world.SurfaceScanner
+import dev.motopoly.world.VanillaBlend
 import dev.motopoly.world.VanillaTerrain
 import org.bukkit.Bukkit
 import org.bukkit.NamespacedKey
@@ -90,18 +91,17 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
         <yellow>1.</yellow> WorldEdit <yellow>//wand</yellow>, <yellow>//pos1</yellow>, <yellow>//pos2</yellow>로 구역 선택
         <yellow>2.</yellow> <yellow>//g [y]</yellow> <gray>지형 생성. y를 주면 그 높이의 평지, 없으면 두 지점의 Y 범위
         <yellow>3.</yellow> <yellow>//undo</yellow>, <yellow>//redo</yellow> <gray>되돌리기
-        <yellow>//sol <1|2|beta|legacy></yellow> <gray>생성 방식 (1 블렌딩, 2 블렌딩+침식, legacy 3.1.0)
+        <yellow>//sol <1|2|beta|legacy></yellow> <gray>생성 방식 (1 블렌딩, 2 블렌딩+침식, beta 바닐라 우선, legacy 3.1.0)
         <yellow>//con <distance|round|rough|step> [값]</yellow> <gray>설정, 값을 빼면 기본값
         <yellow>//info</yellow> <gray>지형 분석. WorldEdit의 수식 생성은 //gen, //generate
         """.trimIndent()
     )
 
-    // beta is offered only once it can run.
-    private fun available() = Sol.values().filter { it != Sol.BETA }
+    private fun available() = Sol.values().toList()
 
     private fun solOf(player: Player): Sol =
         player.persistentDataContainer.get(key("sol"), PersistentDataType.STRING)
-            ?.let { Sol.of(it) }?.takeIf { it in available() } ?: Sol.BLEND
+            ?.let { Sol.of(it) } ?: Sol.BLEND
 
     private fun sol(player: Player, value: String?) {
         val names = available().joinToString("|") { it.id() }
@@ -209,14 +209,15 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
                 return
             }
         }
+        val sol = solOf(player)
+        if (sol == Sol.BETA) player.msg("<gray>beta는 시드의 바닐라 지형을 생성해요. Y, round, rough, step 설정은 쓰지 않아요.")
         val low = level ?: region.minimumPoint.y()
         val high = level ?: region.maximumPoint.y()
-        if (low < minY || high > maxY) {
+        if (sol != Sol.BETA && (low < minY || high > maxY)) {
             player.msg("<red>Y는 $minY~$maxY 사이여야 해요. <gray>(지금 $low~$high)")
             return
         }
         val settings = plugin.settings
-        val sol = solOf(player)
         val params = GenerateParams(
             low, high, roughOf(player), settings.scale, distanceOf(player), BLUR_PASSES, stepOf(player).toDouble(),
             world.seed, minY, maxY, roundOf(player),
@@ -226,7 +227,18 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
         busy += player.uniqueId
         player.msg("<gray>주변 지형을 분석하고 땅을 설계하는 중...")
         SurfaceScanner.scan(world, region, margin, plugin.async).thenApplyAsync({ grid ->
-            val vanilla = if (settings.vanillaTerrain) {
+            val vanilla = if (sol == Sol.BETA) {
+                // Chunks under the selection are "new"; every other scanned chunk is old ground to meet.
+                val min = region.minimumPoint
+                val max = region.maximumPoint
+                val blender = VanillaBlend.around(
+                    grid, { cx, cz -> cx in (min.x() shr 4)..(max.x() shr 4) && cz in (min.z() shr 4)..(max.z() shr 4) },
+                    grid.world.minHeight shr 4, (grid.world.maxHeight - grid.world.minHeight) shr 4,
+                )
+                VanillaTerrain.sample(
+                    grid.world, grid.originX, grid.originZ, grid.width, grid.depth, plugin.slF4JLogger, blender,
+                ) ?: error("바닐라 지형을 계산할 수 없어요. 이 월드에서는 beta를 쓸 수 없어요.")
+            } else if (settings.vanillaTerrain) {
                 VanillaTerrain.sample(grid.world, grid.originX, grid.originZ, grid.width, grid.depth, plugin.slF4JLogger)
             } else {
                 null
@@ -246,7 +258,7 @@ class MotopolyCommands(private val plugin: MotopolyPlugin) : Listener {
                 }
                 val (around, generation) = result
                 val rise = maxOf(high - around.median(), around.median() - low)
-                if (rise > params.edge() * maxOf(1.0, params.maxStep())) {
+                if (sol != Sol.BETA && rise > params.edge() * maxOf(1.0, params.maxStep())) {
                     player.msg("<yellow>주변과 높이 차가 커서 경사가 가팔라져요. <gray>//con distance ${minOf(64, rise)} 를 권장해요.")
                 }
                 val target = generation.plan.target()
